@@ -32,6 +32,11 @@
           '<!@pymod_do_main(GN-scraper "<(V8_ROOT)/BUILD.gn"  "torque_files =.*?v8_enable_webassembly.*?torque_files \\+= ")',
         ],
       }],
+      ['v8_enable_temporal_support==1', {
+        'torque_files': [
+          '<!@pymod_do_main(GN-scraper "<(V8_ROOT)/BUILD.gn"  "torque_files =.*?v8_enable_temporal_support.*?torque_files \\+= ")',
+        ],
+      }],
     ],
   },
   'includes': ['toolchain.gypi', 'features.gypi'],
@@ -314,6 +319,11 @@
             '<(icu_gyp_path):icuuc',
           ],
         }],
+        ['v8_enable_temporal_support==1', {
+          'dependencies': [
+            '../../deps/temporal/temporal_capi/temporal_capi.gyp:temporal_capi',
+          ],
+        }],
       ],
     },  # v8_initializers_slow
     {
@@ -349,6 +359,11 @@
           ],
           'sources': [
             '<!@pymod_do_main(GN-scraper "<(V8_ROOT)/BUILD.gn"  "\\"v8_initializers.*?v8_enable_webassembly.*?sources \\+= ")',
+          ],
+        }],
+        ['v8_enable_temporal_support==1', {
+          'dependencies': [
+            '../../deps/temporal/temporal_capi/temporal_capi.gyp:temporal_capi',
           ],
         }],
         ['v8_target_arch=="ia32"', {
@@ -1120,6 +1135,14 @@
         ['v8_enable_sparkplug==1', {
           'sources': [
             '<!@pymod_do_main(GN-scraper "<(V8_ROOT)/BUILD.gn"  "\\"v8_base_without_compiler.*?v8_enable_sparkplug.*?sources \\+= ")',
+          ],
+        }],
+        ['v8_enable_temporal_support==1', {
+          'dependencies': [
+            '../../deps/temporal/temporal_capi/temporal_capi.gyp:temporal_capi',
+          ],
+          'sources': [
+            '<!@pymod_do_main(GN-scraper "<(V8_ROOT)/BUILD.gn"  "\\"v8_base_without_compiler.*?v8_enable_temporal_support.*?sources \\+= ")',
           ],
         }],
         ['v8_enable_maglev==1', {
