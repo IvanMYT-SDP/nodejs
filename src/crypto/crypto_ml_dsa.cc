@@ -35,7 +35,7 @@ constexpr const char* GetMlDsaAlgorithmName(int id) {
  * - "kty": "AKP" (Asymmetric Key Pair - required)
  * - "alg": "ML-DSA-XX" (Algorithm identifier - required for "AKP")
  * - "pub": "<Base64URL-encoded raw public key>" (required)
- * - "priv": <"Base64URL-encoded raw seed>" (required for private keys only)
+ * - "priv": "<Base64URL-encoded raw seed>" (required for private keys)
  */
 bool ExportJwkMlDsaKey(Environment* env,
                        const KeyObjectData& key,
