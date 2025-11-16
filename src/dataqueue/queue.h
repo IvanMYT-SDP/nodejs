@@ -2,7 +2,9 @@
 
 #if defined(NODE_WANT_INTERNALS) && NODE_WANT_INTERNALS
 
+#include <async_wrap.h>
 #include <base_object.h>
+#include <env-inl.h>
 #include <memory_tracker.h>
 #include <node.h>
 #include <node_bob.h>
@@ -16,6 +18,8 @@
 #include <vector>
 
 namespace node {
+using v8::Local;
+using v8::Value;
 
 // Represents a sequenced collection of data sources that can be
 // consumed as a single logical stream of data. Sources can be
@@ -124,6 +128,8 @@ namespace node {
 // For non-idempotent DataQueues, only a single reader is ever allowed for
 // the DataQueue, and the data can only ever be read once.
 
+class DataQueueFeeder;
+
 class DataQueue : public MemoryRetainer {
  public:
   struct Vec {
@@ -186,6 +192,10 @@ class DataQueue : public MemoryRetainer {
     // idempotent and cannot preserve that quality, subsequent reads
     // must fail with an error when a variance is detected.
     virtual bool is_idempotent() const = 0;
+
+    // calls if required readers to invalidate next function's
+    // which may hold captures to stream and session objects
+    virtual void clearPendingNext() = 0;
   };
 
   // Creates an idempotent DataQueue with a pre-established collection
@@ -223,6 +233,8 @@ class DataQueue : public MemoryRetainer {
 
   static std::unique_ptr<Entry> CreateFdEntry(Environment* env,
                                               v8::Local<v8::Value> path);
+
+  static std::unique_ptr<Entry> CreateFeederEntry(DataQueueFeeder* feeder);
 
   // Creates a Reader for the given queue. If the queue is idempotent,
   // any number of readers can be created, all of which are guaranteed
@@ -293,12 +305,76 @@ class DataQueue : public MemoryRetainer {
   // been set, maybeCapRemaining() will return std::nullopt.
   virtual std::optional<uint64_t> maybeCapRemaining() const = 0;
 
+  // calls all entries and readers to invalidate next function's
+  // which may hold captures to stream and session objects
+  virtual void clearPendingNext() = 0;
+
   // BackpressureListeners only work on non-idempotent DataQueues.
   virtual void addBackpressureListener(BackpressureListener* listener) = 0;
   virtual void removeBackpressureListener(BackpressureListener* listener) = 0;
 
   static void Initialize(Environment* env, v8::Local<v8::Object> target);
   static void RegisterExternalReferences(ExternalReferenceRegistry* registry);
+};
+
+class DataQueueFeeder final : public AsyncWrap {
+ public:
+  using Next = bob::Next<DataQueue::Vec>;
+
+  DataQueueFeeder(Environment* env, v8::Local<v8::Object> object);
+
+  static void RegisterExternalReferences(ExternalReferenceRegistry* registry);
+
+  static BaseObjectPtr<DataQueueFeeder> Create();
+
+  void setDataQueue(std::shared_ptr<DataQueue> queue) { dataQueue_ = queue; }
+
+  void clearPendingNext() { pendingPulls_.clear(); }
+
+  struct PendingPull {
+    Next next;
+    explicit PendingPull(Next next) : next(std::move(next)) {}
+  };
+
+  void addPendingPull(PendingPull toAdd) {
+    pendingPulls_.emplace_back(std::move(toAdd));
+  }
+
+  bool Done() { return done; }
+
+  void DrainAndClose();
+  void tryWakePulls();
+
+  SET_NO_MEMORY_INFO()
+  SET_MEMORY_INFO_NAME(DataQueueFeeder)
+  SET_SELF_SIZE(DataQueueFeeder)
+
+  static void New(const v8::FunctionCallbackInfo<v8::Value>& args);
+  static void Submit(const v8::FunctionCallbackInfo<v8::Value>& args);
+  static void Error(const v8::FunctionCallbackInfo<v8::Value>& args);
+  static void Ready(const v8::FunctionCallbackInfo<v8::Value>& args);
+  static void AddFakePull(const v8::FunctionCallbackInfo<v8::Value>& args);
+
+  static v8::Local<v8::FunctionTemplate> GetConstructorTemplate(
+      Environment* env);
+
+  static void CreatePerIsolateProperties(IsolateData* isolate_data,
+                                         v8::Local<v8::ObjectTemplate> target);
+  static void CreatePerContextProperties(v8::Local<v8::Object> target,
+                                         v8::Local<v8::Value> unused,
+                                         v8::Local<v8::Context> context,
+                                         void* priv);
+
+  static BaseObjectPtr<DataQueueFeeder> Create(Environment* env);
+
+  static bool HasInstance(Environment* env, v8::Local<v8::Value> object);
+
+ private:
+  std::shared_ptr<DataQueue> dataQueue_;
+  v8::Global<v8::Promise::Resolver> readFinish_;
+
+  std::deque<PendingPull> pendingPulls_;
+  bool done = false;
 };
 
 }  // namespace node

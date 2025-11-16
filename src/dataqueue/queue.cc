@@ -20,10 +20,18 @@
 
 namespace node {
 
+using v8::ArrayBuffer;
 using v8::ArrayBufferView;
 using v8::BackingStore;
+using v8::FunctionCallbackInfo;
+using v8::FunctionTemplate;
+using v8::Isolate;
 using v8::Local;
 using v8::Object;
+using v8::ObjectTemplate;
+using v8::Promise;
+using v8::TypedArray;
+using v8::Uint8Array;
 using v8::Value;
 
 namespace {
@@ -34,6 +42,7 @@ class NonIdempotentDataQueueReader;
 class EntryImpl : public DataQueue::Entry {
  public:
   virtual std::shared_ptr<DataQueue::Reader> get_reader() = 0;
+  virtual void clearPendingNext() = 0;
 };
 
 class DataQueueImpl final : public DataQueue,
@@ -155,6 +164,12 @@ class DataQueueImpl final : public DataQueue,
       return capped_size > size ? capped_size - size : 0UL;
     }
     return std::nullopt;
+  }
+
+  void clearPendingNext() override {
+    for (const auto& entry : entries_) {
+      entry->clearPendingNext();
+    }
   }
 
   void MemoryInfo(node::MemoryTracker* tracker) const override {
@@ -448,9 +463,13 @@ class NonIdempotentDataQueueReader final
                             status == bob::Status::STATUS_EOS,
                         vecs == nullptr && count == 0);
           if (status == bob::Status::STATUS_EOS) {
+            current_reader_ = nullptr;
+            // must be done before erasing the entries
+            // as FdEntry's and FeederEntry's reader hold
+            // a pointer to the entry! and FeederEntry
+            // invoke it in destructor
             data_queue_->entries_.erase(data_queue_->entries_.begin());
             ended_ = data_queue_->entries_.empty();
-            current_reader_ = nullptr;
             if (!ended_) status = bob::Status::STATUS_CONTINUE;
             std::move(next)(status, nullptr, 0, [](uint64_t) {});
             return;
@@ -584,6 +603,10 @@ class EmptyEntry final : public EntryImpl {
     return std::make_unique<EmptyEntry>();
   }
 
+  void clearPendingNext() override {
+    // this is a noop for an empty object
+  }
+
   std::optional<uint64_t> size() const override { return 0; }
 
   bool is_idempotent() const override { return true; }
@@ -696,6 +719,10 @@ class InMemoryEntry final : public EntryImpl {
     return makeEntry(start, byte_length_ - start);
   }
 
+  void clearPendingNext() override {
+    // this is a noop for an object, that immediately calls next.
+  }
+
   std::optional<uint64_t> size() const override { return byte_length_; }
 
   bool is_idempotent() const override { return true; }
@@ -742,6 +769,11 @@ class DataQueueEntry : public EntryImpl {
     if (!sliced) return nullptr;
 
     return std::make_unique<DataQueueEntry>(std::move(sliced));
+  }
+
+  void clearPendingNext() override {
+    // this is just calls clearPendingNext of the queue
+    data_queue_->clearPendingNext();
   }
 
   // Returns the number of bytes represented by this Entry if it is
@@ -862,6 +894,8 @@ class FdEntry final : public EntryImpl {
     return std::make_unique<FdEntry>(env_, path_, stat_, new_start, new_end);
   }
 
+  void clearPendingNext() override { clearPendingNextImpl(); }
+
   std::optional<uint64_t> size() const override { return end_ - start_; }
 
   bool is_idempotent() const override { return true; }
@@ -878,6 +912,16 @@ class FdEntry final : public EntryImpl {
   uv_stat_t stat_;
   uint64_t start_ = 0;
   uint64_t end_ = 0;
+
+  class ReaderImpl;
+  std::unordered_set<ReaderImpl*> readers_;
+
+  void clearPendingNextImpl() {
+    // this should clear all pending pulls from the FD reader
+    for (ReaderImpl* p : readers_) {
+      p->ClearAllPendingPulls();
+    }
+  }
 
   bool is_modified(const uv_stat_t& other) {
     return other.st_size != stat_.st_size ||
@@ -926,12 +970,14 @@ class FdEntry final : public EntryImpl {
         : env_(handle->env()), handle_(std::move(handle)), entry_(entry) {
       handle_->PushStreamListener(this);
       handle_->env()->AddCleanupHook(cleanup, this);
+      entry_->readers_.insert(this);
     }
 
     ~ReaderImpl() override {
       handle_->env()->RemoveCleanupHook(cleanup, this);
       DrainAndClose();
       handle_->RemoveStreamListener(this);
+      entry_->readers_.erase(this);
     }
 
     uv_buf_t OnStreamAlloc(size_t suggested_size) override {
@@ -1056,6 +1102,8 @@ class FdEntry final : public EntryImpl {
       return std::move(pending_pulls_.front());
     }
 
+    void ClearAllPendingPulls() { pending_pulls_.clear(); }
+
     friend class FdEntry;
   };
 
@@ -1063,8 +1111,77 @@ class FdEntry final : public EntryImpl {
 };
 
 // ============================================================================
+class FeederEntry final : public EntryImpl {
+ public:
+  FeederEntry(DataQueueFeeder* feeder) : feeder_(feeder) {}
 
+  static std::unique_ptr<FeederEntry> Create(DataQueueFeeder* feeder) {
+    return std::make_unique<FeederEntry>(feeder);
+  }
+
+  std::shared_ptr<DataQueue::Reader> get_reader() override {
+    return ReaderImpl::Create(this);
+  }
+
+  std::unique_ptr<Entry> slice(
+      uint64_t start, std::optional<uint64_t> end = std::nullopt) override {
+    // we are not idempotent
+    return std::unique_ptr<Entry>(nullptr);
+  }
+
+  std::optional<uint64_t> size() const override {
+    return std::optional<uint64_t>();
+  }
+
+  bool is_idempotent() const override { return false; }
+
+  void clearPendingNext() override {
+    if (feeder_) feeder_->clearPendingNext();
+  }
+
+  SET_NO_MEMORY_INFO()
+  SET_MEMORY_INFO_NAME(FeederEntry)
+  SET_SELF_SIZE(FeederEntry)
+
+ private:
+  DataQueueFeeder* feeder_;
+
+  class ReaderImpl final : public DataQueue::Reader,
+                           public std::enable_shared_from_this<ReaderImpl> {
+   public:
+    static std::shared_ptr<ReaderImpl> Create(FeederEntry* entry) {
+      return std::make_shared<ReaderImpl>(entry);
+    }
+
+    explicit ReaderImpl(FeederEntry* entry) : entry_(entry) {}
+
+    ~ReaderImpl() { entry_->feeder_->DrainAndClose(); }
+
+    int Pull(Next next,
+             int options,
+             DataQueue::Vec* data,
+             size_t count,
+             size_t max_count_hint = bob::kMaxCountHint) override {
+      if (entry_->feeder_->Done()) {
+        std::move(next)(bob::STATUS_EOS, nullptr, 0, [](uint64_t) {});
+        return bob::STATUS_EOS;
+      }
+      entry_->feeder_->addPendingPull(
+          DataQueueFeeder::PendingPull(std::move(next)));
+      entry_->feeder_->tryWakePulls();
+      return bob::STATUS_WAIT;
+    }
+
+    SET_NO_MEMORY_INFO()
+    SET_MEMORY_INFO_NAME(FeederEntry::Reader)
+    SET_SELF_SIZE(ReaderImpl)
+
+   private:
+    FeederEntry* entry_;
+  };
+};
 }  // namespace
+// ============================================================================
 
 std::shared_ptr<DataQueue> DataQueue::CreateIdempotent(
     std::vector<std::unique_ptr<Entry>> list) {
@@ -1138,6 +1255,11 @@ std::unique_ptr<DataQueue::Entry> DataQueue::CreateFdEntry(Environment* env,
   return FdEntry::Create(env, path);
 }
 
+std::unique_ptr<DataQueue::Entry> DataQueue::CreateFeederEntry(
+    DataQueueFeeder* feeder) {
+  return FeederEntry::Create(feeder);
+}
+
 void DataQueue::Initialize(Environment* env, v8::Local<v8::Object> target) {
   // Nothing to do here currently.
 }
@@ -1147,4 +1269,211 @@ void DataQueue::RegisterExternalReferences(
   // Nothing to do here currently.
 }
 
+DataQueueFeeder::DataQueueFeeder(Environment* env, Local<Object> object)
+    : AsyncWrap(env, object) {
+  MakeWeak();
+}
+
+void DataQueueFeeder::tryWakePulls() {
+  if (!readFinish_.IsEmpty()) {
+    v8::Local<v8::Promise::Resolver> resolver =
+        readFinish_.Get(env()->isolate());
+    // I do not think, that this can error...
+    [[maybe_unused]] v8::Maybe<bool> ignoredResult =
+        resolver->Resolve(env()->context(), v8::True(env()->isolate()));
+    readFinish_.Reset();
+  }
+}
+
+void DataQueueFeeder::DrainAndClose() {
+  if (done) return;
+  done = true;
+  // do not do this several time, and note,
+  // it may be called several times.
+  while (!pendingPulls_.empty()) {
+    auto& pending = pendingPulls_.front();
+    auto pop = OnScopeLeave([this] { pendingPulls_.pop_front(); });
+    pending.next(bob::STATUS_EOS, nullptr, 0, [](uint64_t) {});
+  }
+  if (!readFinish_.IsEmpty()) {
+    Local<v8::Promise::Resolver> resolver = readFinish_.Get(env()->isolate());
+    [[maybe_unused]] v8::Maybe<bool> ignoredResult =
+        resolver->Resolve(env()->context(), v8::False(env()->isolate()));
+    readFinish_.Reset();
+  }
+}
+
+void DataQueueFeeder::New(const FunctionCallbackInfo<Value>& args) {
+  DCHECK(args.IsConstructCall());
+  auto env = Environment::GetCurrent(args);
+  new DataQueueFeeder(env, args.This());
+}
+
+void DataQueueFeeder::Ready(const FunctionCallbackInfo<Value>& args) {
+  Environment* env = Environment::GetCurrent(args);
+  DataQueueFeeder* feeder;
+  ASSIGN_OR_RETURN_UNWRAP(&feeder, args.This());
+  if (feeder->pendingPulls_.size() > 0) {
+    feeder->readFinish_.Reset();
+    return;
+  } else {
+    Local<Promise::Resolver> readFinish =
+        Promise::Resolver::New(env->context()).ToLocalChecked();
+    feeder->readFinish_.Reset(env->isolate(), readFinish);
+    args.GetReturnValue().Set(readFinish->GetPromise());
+    return;
+  }
+}
+
+void DataQueueFeeder::Submit(const FunctionCallbackInfo<Value>& args) {
+  Environment* env = Environment::GetCurrent(args);
+  DataQueueFeeder* feeder;
+  ASSIGN_OR_RETURN_UNWRAP(&feeder, args.This());
+
+  bool done = false;
+  if (args[1]->IsBoolean() && args[1].As<v8::Boolean>()->Value()) {
+    done = true;
+  }
+  if (!args[0].IsEmpty() && !args[0]->IsUndefined() && !args[0]->IsNull()) {
+    CHECK_GT(feeder->pendingPulls_.size(), 0);
+    auto chunk = args[0];
+
+    if (chunk->IsArrayBuffer()) {
+      auto buffer = chunk.As<ArrayBuffer>();
+      chunk = Uint8Array::New(buffer, 0, buffer->ByteLength());
+    }
+    if (!chunk->IsTypedArray()) {
+      THROW_ERR_INVALID_ARG_TYPE(
+          env, "Invalid data must be Arraybuffer or TypedArray");
+      return;
+    }
+    Local<TypedArray> typedArray = chunk.As<TypedArray>();
+    // now we create a copy
+    // detaching, would not be a good idea for example, such
+    // a limitation is not given with W3C Webtransport
+    // if we do not do it here, a transform stream would
+    // be needed to do the copy in the Webtransport case.
+    // there may be also troubles, if multiple Uint8Array
+    // are derived in a parser from a single ArrayBuffer
+    size_t nread = typedArray->ByteLength();
+    auto backingUniq = v8::ArrayBuffer::NewBackingStore(
+        env->isolate(),
+        nread,
+        v8::BackingStoreInitializationMode::kUninitialized,
+        v8::BackingStoreOnFailureMode::kReturnNull);
+    if (!backingUniq) {
+      THROW_ERR_MEMORY_ALLOCATION_FAILED(env);
+      return;
+    }
+    std::shared_ptr<BackingStore> backing = std::move(backingUniq);
+
+    auto originalStore = typedArray->Buffer()->GetBackingStore();
+    const void* originalData =
+        static_cast<char*>(originalStore->Data()) + typedArray->ByteOffset();
+    memcpy(backing->Data(), originalData, nread);
+    auto& pending = feeder->pendingPulls_.front();
+    auto pop = OnScopeLeave([feeder] {
+      if (feeder->pendingPulls_.size() > 0) feeder->pendingPulls_.pop_front();
+    });
+    DataQueue::Vec vec;
+    vec.base = static_cast<uint8_t*>(backing->Data());
+    vec.len = static_cast<uint64_t>(nread);
+    pending.next(bob::STATUS_CONTINUE, &vec, 1, [backing](uint64_t) {});
+  }
+  if (done) {
+    feeder->DrainAndClose();
+    feeder->readFinish_.Reset();
+    args.GetReturnValue().Set(v8::False(env->isolate()));
+    return;
+  } else {
+    if (feeder->pendingPulls_.size() > 0) {
+      feeder->readFinish_.Reset();
+      args.GetReturnValue().Set(v8::True(env->isolate()));
+      return;
+    } else {
+      Local<Promise::Resolver> readFinish =
+          Promise::Resolver::New(env->context()).ToLocalChecked();
+      feeder->readFinish_.Reset(env->isolate(), readFinish);
+      args.GetReturnValue().Set(readFinish->GetPromise());
+      return;
+    }
+  }
+}
+
+void DataQueueFeeder::Error(const FunctionCallbackInfo<Value>& args) {
+  DataQueueFeeder* feeder;
+  ASSIGN_OR_RETURN_UNWRAP(&feeder, args.This());
+  // FIXME, how should I pass on the error
+  // ResetStream must be send also
+  feeder->DrainAndClose();
+}
+
+void DataQueueFeeder::AddFakePull(const FunctionCallbackInfo<Value>& args) {
+  DataQueueFeeder* feeder;
+  ASSIGN_OR_RETURN_UNWRAP(&feeder, args.This());
+  // this adds a fake pull for testing code, not to be used anywhere else
+  Next dummyNext = [](int, const DataQueue::Vec*, size_t, bob::Done) {
+    // intentionally empty
+  };
+  feeder->addPendingPull(PendingPull(std::move(dummyNext)));
+  feeder->tryWakePulls();
+}
+
+bool DataQueueFeeder::HasInstance(Environment* env, Local<Value> object) {
+  return GetConstructorTemplate(env)->HasInstance(object);
+}
+
+Local<FunctionTemplate> DataQueueFeeder::GetConstructorTemplate(
+    Environment* env) {
+  Local<FunctionTemplate> tmpl = env->data_queue_feeder_constructor_template();
+  if (tmpl.IsEmpty()) {
+    Isolate* isolate = env->isolate();
+    tmpl = NewFunctionTemplate(isolate, DataQueueFeeder::New);
+    tmpl->InstanceTemplate()->SetInternalFieldCount(
+        BaseObject::kInternalFieldCount);
+    tmpl->SetClassName(
+        FIXED_ONE_BYTE_STRING(env->isolate(), "DataQueueFeeder"));
+    tmpl->Inherit(AsyncWrap::GetConstructorTemplate(env));
+    env->set_data_queue_feeder_constructor_template(tmpl);
+    SetProtoMethod(isolate, tmpl, "error", Error);
+    SetProtoMethod(isolate, tmpl, "submit", Submit);
+    SetProtoMethod(isolate, tmpl, "ready", Ready);
+    SetProtoMethod(isolate, tmpl, "addFakePull", AddFakePull);
+  }
+  return tmpl;
+}
+
+void DataQueueFeeder::CreatePerIsolateProperties(IsolateData* isolate_data,
+                                         v8::Local<v8::ObjectTemplate> target) {}
+
+void DataQueueFeeder::CreatePerContextProperties(v8::Local<v8::Object> target,
+                                                 v8::Local<v8::Value> unused,
+                                                 v8::Local<v8::Context> context,
+                                                 void* priv) {
+  Environment* env = Environment::GetCurrent(context);
+  SetConstructorFunction(context,
+                         target,
+                         "DataQueueFeeder",
+                         GetConstructorTemplate(env),
+                         SetConstructorFunctionFlag::NONE);
+}
+
+void DataQueueFeeder::RegisterExternalReferences(
+    ExternalReferenceRegistry* registry) {
+  registry->Register(DataQueueFeeder::New);
+  registry->Register(DataQueueFeeder::Submit);
+  registry->Register(DataQueueFeeder::Error);
+  registry->Register(DataQueueFeeder::Ready);
+  registry->Register(DataQueueFeeder::AddFakePull);
+}
+
 }  // namespace node
+
+NODE_BINDING_CONTEXT_AWARE_INTERNAL(
+  dataqueuefeeder,
+  node::DataQueueFeeder::CreatePerContextProperties
+)
+NODE_BINDING_PER_ISOLATE_INIT(
+    dataqueuefeeder, node::DataQueueFeeder::CreatePerIsolateProperties)
+NODE_BINDING_EXTERNAL_REFERENCE(dataqueuefeeder,
+    node::DataQueueFeeder::RegisterExternalReferences)
