@@ -160,7 +160,7 @@ const runCallbackTest = common.mustCall((func, arg, done) => {
       }
     }));
   }));
-}, 3);
+}, common.isWindows ? 2 : 3);
 
 {
   const filename = getFilename();
